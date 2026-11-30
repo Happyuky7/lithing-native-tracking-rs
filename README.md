@@ -6,7 +6,7 @@
 
 **A standalone motion tracking engine in Rust, on ONNX Runtime: face and hands today, body next. Not tied to a web view, not tied to one app.**
 
-[![Version](https://img.shields.io/badge/version-0.1.0-06b6d4.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.2.0-06b6d4.svg)](Cargo.toml)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-06b6d4.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.92+-orange?logo=rust)](https://www.rust-lang.org)
 [![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-DirectML%20%7C%20CPU-22d3ee)](https://onnxruntime.ai)
