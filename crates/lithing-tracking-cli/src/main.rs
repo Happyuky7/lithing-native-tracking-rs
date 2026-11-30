@@ -529,7 +529,8 @@ fn filter(args: FilterArgs) -> Result<()> {
         }
     }
     let stat = metrics::Stat::of(&mut times);
-    println!("{} frames {}x{} -> 640x480, {mode:?} light filter: mean {:.3} ms, p50 {:.3} ms, p95 {:.3} ms per frame", id, info.width, info.height, stat.mean, stat.p50, stat.p95);
+    let (out_w, out_h) = lithing_tracking::light::processing_size(info.width, info.height);
+    println!("{} frames {}x{} -> {out_w}x{out_h}, {mode:?} light filter: mean {:.3} ms, p50 {:.3} ms, p95 {:.3} ms per frame", id, info.width, info.height, stat.mean, stat.p50, stat.p95);
     Ok(())
 }
 

@@ -85,10 +85,11 @@ Key decisions:
 | `frame.rs` | `Frame`, `FramePool`, `LatestFrame` (one-slot mailbox, lockstep wait) |
 | `source.rs` | `Y4mSource` (+ ffmpeg pipe), `CameraSource` (nokhwa on its own thread, MJPEG→YUYV→fastest→any fallbacks, reports what it got; runs "Keep frame rate" on the camera thread: one-second delivered-rate windows + sparse frame luma) |
 | `lithing-camera-controls` (crate) | `CameraControls` trait with the Media Foundation (`windows.rs`) and V4L2 (`linux.rs`) backends, the `KeepFrameRate` policy (`keep.rs`, mock-tested) and the restore journal |
+| `push.rs` | `PushSource` / `FramePusher`: frames pushed by a host (Android's Camera2 through JNI), YUV 4:2:0 with any strides → RGB rotated upright, newest wins |
 | `geometry.rs` | rects, crops, anchors, decoding, NMS |
 | `inference.rs` | sessions, providers, `AdaptiveModel` (Auto) |
 | `models.rs` | face and hand model loops with ROI tracking |
-| `face_post.rs`, `hands_post.rs`, `hand_pose.rs`, `tongue.rs` | the ported post-processing |
+| `face_post.rs`, `eyes.rs`, `hands_post.rs`, `hand_pose.rs`, `hand_plausibility.rs`, `tongue.rs` | the ported post-processing (eye openness with the two eyes weighed together; the hand plausibility gate and acquisition) |
 | `light.rs` | the low / high light image filter (Chromium canvas filter semantics) and per-mode face thresholds |
 | `pipeline.rs` | threads, scheduling, `Tracker` API |
 | `stress.rs` | in-memory MatMul chain for GPU-contention benchmarks |
@@ -209,8 +210,9 @@ and precision 0.92 at 0.5.
 The web tracker's camera fixes are ported whole: the image filter the face
 models see, the thresholds, holds, smoothing and step limits, and the glasses
 weights (INTEGRATION.md, "Feature coverage", lists each value). The image
-filter is `light.rs`: the frame (rescaled to the web's 640x480 processing
-canvas when the camera has another size) goes through Chromium's canvas
+filter is `light.rs`: the frame (drawn into the web's processing canvas,
+640 wide with the camera's own proportions: 640x480 for 4:3, 640x360 for
+16:9, 640x853 for a portrait phone frame) goes through Chromium's canvas
 `filter` semantics before the face detector and landmarker; hands and the
 tongue detector keep the unfiltered frame, as on the web.
 

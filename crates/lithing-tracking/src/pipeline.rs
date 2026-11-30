@@ -16,6 +16,7 @@
 
 use crate::face_post::{FacePost, FaceSettings};
 use crate::frame::{Frame, FramePool, LatestFrame};
+use crate::hand_plausibility::{self, HandConfidence};
 use crate::hands_post::{HandSettings, HandsPost};
 use crate::inference::{ExecutionProvider, InferenceError, InferenceOptions};
 use crate::light::{self, LightFilter, LightMode};
@@ -193,6 +194,8 @@ pub struct Tracker {
 struct HandJob {
     frame: Arc<Frame>,
     allow_palm: bool,
+    /// The hand models' thresholds of the light mode (web handConfidence).
+    confidence: HandConfidence,
 }
 
 struct HandReply {
@@ -258,6 +261,10 @@ impl Tracker {
                                 applied = boosted;
                                 priority::set_current(if boosted { ThreadPriority::Normal.max(priority) } else { priority });
                             }
+                            let options = &mut models.options;
+                            options.min_detection_confidence = job.confidence.detection;
+                            options.min_presence_confidence = job.confidence.presence;
+                            options.min_tracking_iou = job.confidence.tracking;
                             let start = Instant::now();
                             let hands = models.process(&job.frame, job.allow_palm);
                             let reply = HandReply { hands, ms: start.elapsed().as_secs_f32() * 1000.0, palm_ms: models.last_palm_ms };
@@ -410,6 +417,8 @@ fn capture_loop(mut source: Box<dyn FrameSource>, mailbox: &LatestFrame, stats: 
         let mut frame = match source.next_frame(&pool, id) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
+            // A pushed source between frames: ask again (and see `stop`).
+            Err(crate::source::SourceError::NoFrame) => continue,
             Err(error) => {
                 stats.errors.fetch_add(1, Ordering::Relaxed);
                 *stats.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
@@ -453,7 +462,7 @@ struct Coordinator {
     slack: f64,
     /// The low / high light image processing of the face input (see light.rs).
     light: LightFilter,
-    /// Size of the image the face models saw last (the 640x480 light canvas or the frame).
+    /// Size of the image the face models saw last (the light canvas, 640 wide, or the frame).
     face_input_size: (u32, u32),
 }
 
@@ -541,16 +550,17 @@ impl Coordinator {
         }
         // Hands start first on their own thread; the face runs here meanwhile.
         let mut hands_sent = false;
+        let confidence = hand_plausibility::hand_confidence(LightMode::from_flags(self.settings.hands.low_light, self.settings.hands.high_light));
         if run_hands {
             self.next_hand_due = next_due(self.next_hand_due, now, hand_interval);
             if parallel && run_face {
-                hands_sent = hand_tx.send(HandJob { frame: frame.clone(), allow_palm: true }).is_ok();
+                hands_sent = hand_tx.send(HandJob { frame: frame.clone(), allow_palm: true, confidence }).is_ok();
             }
         }
         let mut face = None;
         let mut light_state = None;
         if run_face {
-            // The face models see the light-filtered 640x480 canvas in low / high light (web update()).
+            // The face models see the light-filtered canvas (640 wide, the camera's proportions) in low / high light (web update()).
             let mode = self.light_mode();
             let (input, state) = self.light.process(frame, mode);
             if mode != LightMode::None {
@@ -572,7 +582,7 @@ impl Coordinator {
             timings.face_detector_ms = self.face_models.last_detector_ms;
             stats.face_runs.fetch_add(1, Ordering::Relaxed);
         }
-        if run_hands && !hands_sent && hand_tx.send(HandJob { frame: frame.clone(), allow_palm: true }).is_ok() {
+        if run_hands && !hands_sent && hand_tx.send(HandJob { frame: frame.clone(), allow_palm: true, confidence }).is_ok() {
             hands_sent = true;
         }
         let post_start = Instant::now();
@@ -639,7 +649,8 @@ impl Coordinator {
                     match reply.hands {
                         Ok(hands) => {
                             let start = Instant::now();
-                            self.hands_post.process(&hands, frame.width, frame.height, self.face_post.face_scale, self.face_post.face_center, now);
+                            let face = self.face_post.recent_face_region(now);
+                            self.hands_post.process(&hands, frame.width, frame.height, self.face_post.face_scale, self.face_post.face_center, face.as_ref(), now);
                             self.last_hands = hands;
                             post_ms += start.elapsed().as_secs_f32() * 1000.0;
                         }

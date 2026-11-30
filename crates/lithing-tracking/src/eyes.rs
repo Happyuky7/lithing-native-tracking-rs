@@ -4,7 +4,11 @@
 //! averaged by weights measured on labelled footage (normal light, a dark
 //! room lit by the monitor, glasses). The levels come from the eye
 //! calibration, or adapt: the open level follows the usual open eye, the
-//! closed level is learnt from blinks. Keep the two files in step.
+//! closed level is learnt from blinks. The two eyes are then weighed
+//! together (`combine_eyes`): a narrowing explained by the rest of the face
+//! (a smile, a raised lip or cheek, a look to the side, a turned head) is
+//! discounted, and one eye may close alone only in a clear wink. Keep the
+//! two files in step.
 
 /// One cue's open and closed level for one eye, in the cue's own units.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -170,6 +174,144 @@ pub fn eye_curve(closure: f32, sensitivity: f32) -> f32 {
     ((closure - dead_zone) / (full - dead_zone)).clamp(0.0, 1.0)
 }
 
+/// Weighing the two eyes together (`combine_eyes`), the same numbers as
+/// EYE_PAIR_TUNING in eye-openness.ts. Fitted on eye diagnostics of a user
+/// with glasses: looking at a second monitor and a one-sided smile narrowed
+/// one eye's lid gap to 55-90 % of the way to closed while the eye's blink
+/// blendshape stayed at 0.3-0.55, and the avatar winked for seconds. Real
+/// blinks close both eyes together and are not touched.
+pub struct PairTuning {
+    /// The expression level over which a narrowed eye is explained by the
+    /// face, and how far the geometric closure then falls back to the blendshape.
+    pub expression_from: f32,
+    pub expression_to: f32,
+    pub expression_allowance: f32,
+    /// In a dark room a smile lifts the blendshape too: discounted by this much at full expression.
+    pub expression_blink_discount: f32,
+    /// A wink needs the blendshape closure and the lid gap closure of the closed eye this far...
+    pub wink_blink_from: f32,
+    pub wink_blink_to: f32,
+    pub wink_gap_from: f32,
+    pub wink_gap_to: f32,
+    /// ...and the other eye this open (below `open_from` fully open, above `open_to` not at all).
+    pub open_from: f32,
+    pub open_to: f32,
+    /// How much of the wink evidence a strong expression vetoes (1 = all of it).
+    pub wink_expression_veto: f32,
+    /// Difference between the eyes always kept (a slight one-sided squint); the rest needs a wink.
+    pub free_difference: f32,
+    /// A clear closure: the lid gap closure (geometric) and the blendshape closure this far. A
+    /// smile or a look down narrows the lids but never shuts them, so a clear closure lifts the
+    /// expression allowance and the wink veto: a real wink raises the cheek on its side (low
+    /// light + glasses: blendshape 0.65-0.8, lid gap past its closed level, expression 0.6-0.75).
+    pub clear_gap_from: f32,
+    pub clear_gap_to: f32,
+    pub clear_blink_from: f32,
+    pub clear_blink_to: f32,
+}
+
+pub const PAIR_TUNING: PairTuning = PairTuning {
+    expression_from: 0.15,
+    expression_to: 0.45,
+    expression_allowance: 0.85,
+    expression_blink_discount: 0.35,
+    wink_blink_from: 0.7,
+    wink_blink_to: 0.95,
+    wink_gap_from: 0.65,
+    wink_gap_to: 0.9,
+    open_from: 0.25,
+    open_to: 0.5,
+    wink_expression_veto: 0.9,
+    free_difference: 0.12,
+    clear_gap_from: 0.8,
+    clear_gap_to: 0.95,
+    clear_blink_from: 0.3,
+    clear_blink_to: 0.5,
+};
+
+/// 0 below `from`, 1 above `to`, linear in between.
+fn ramp(value: f32, from: f32, to: f32) -> f32 {
+    ((value - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+/// How much the rest of the face explains a narrowed eye, 0..1: a smile, a
+/// raised upper lip or cheek (the cheek pushes the lower lid up), the eyes
+/// turned to one side or down (looking down lowers both upper lids; a real
+/// blink also reads as a look down, but it reaches a clear closure, which
+/// lifts the allowance in [`combine_eyes`]), or the head turned (`head_yaw`
+/// from the neutral pose).
+/// `blend` reads a MediaPipe blendshape by name; both sides are taken, so the
+/// result does not depend on which side is which.
+pub fn eye_expression_level(blend: impl Fn(&str) -> f32, head_yaw: f32) -> f32 {
+    let both = |left: &str, right: &str| blend(left).max(blend(right));
+    let smile = both("mouthSmileLeft", "mouthSmileRight");
+    let upper_lip = both("mouthUpperUpLeft", "mouthUpperUpRight") * 0.8;
+    let cheek = both("cheekSquintLeft", "cheekSquintRight");
+    let sideways = ramp(both("eyeLookInLeft", "eyeLookInRight").max(both("eyeLookOutLeft", "eyeLookOutRight")), 0.3, 0.65);
+    let down = ramp(blend("eyeLookDownLeft").min(blend("eyeLookDownRight")), 0.35, 0.6);
+    let turned = ramp(head_yaw.abs(), 0.08, 0.3);
+    let level = smile.max(upper_lip).max(cheek).max(sideways).max(down).max(turned);
+    if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// One frame of both eyes (index 0 the user's right eye), weighed together by [`combine_eyes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EyePair {
+    pub valid: [bool; 2],
+    /// Fused closure, 0 open .. 1 closed.
+    pub fused: [f32; 2],
+    /// The blendshape's closure between its open and closed level.
+    pub blink: [f32; 2],
+    /// The geometric closure (the two lid gap cues weighted).
+    pub gap: [f32; 2],
+    /// Closure after the expression allowance and the wink rule.
+    pub combined: [f32; 2],
+    /// How sure the pair is that this eye winks on its own (0..1).
+    pub wink: [f32; 2],
+    /// The expression level used (0..1).
+    pub expression: f32,
+}
+
+/// Weighs the eyes of one frame together into `pair.combined`:
+///
+/// 1. Expression allowance: while the face explains a narrowed eye (smile,
+///    look to the side), the lid gap's closure counts only as far as the
+///    blink blendshape agrees with it.
+/// 2. Winks: the eyes may differ by `free_difference`; any more of one eye
+///    closing on its own needs a wink: that eye's blendshape and lid gap both
+///    near their closed level (or a clear closure, which no expression
+///    vetoes), the other eye clearly open, and no strong expression
+///    otherwise. Otherwise both eyes take the more open one's closure (a
+///    blink, which closes both, is not changed).
+pub fn combine_eyes(pair: &mut EyePair, expression: f32) {
+    let t = &PAIR_TUNING;
+    pair.expression = expression;
+    let explained = ramp(expression, t.expression_from, t.expression_to);
+    let mut clear = [0.0f32; 2];
+    for eye in 0..2 {
+        clear[eye] = ramp(pair.gap[eye], t.clear_gap_from, t.clear_gap_to) * ramp(pair.blink[eye], t.clear_blink_from, t.clear_blink_to);
+        let allowance = explained * t.expression_allowance * (1.0 - clear[eye]);
+        let fused = pair.fused[eye];
+        let vouched = pair.blink[eye].max(0.0) * (1.0 - t.expression_blink_discount * explained);
+        pair.combined[eye] = fused - allowance * (fused - vouched).max(0.0);
+        pair.wink[eye] = 0.0;
+    }
+    if !pair.valid[0] || !pair.valid[1] {
+        return;
+    }
+    let closed = if pair.combined[0] >= pair.combined[1] { 0 } else { 1 };
+    let low = pair.combined[1 - closed];
+    let difference = pair.combined[closed] - low;
+    if difference <= t.free_difference {
+        return;
+    }
+    // A clear closure is wink evidence on its own, and the expression cannot veto it.
+    let shut = clear[closed].max(ramp(pair.blink[closed], t.wink_blink_from, t.wink_blink_to) * ramp(pair.gap[closed], t.wink_gap_from, t.wink_gap_to));
+    let wink = shut * (1.0 - ramp(low, t.open_from, t.open_to)) * (1.0 - explained * t.wink_expression_veto * (1.0 - clear[closed]));
+    pair.wink[closed] = wink;
+    pair.combined[closed] = low + t.free_difference + (difference - t.free_difference) * wink;
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct CueState {
     open: f32,
@@ -242,11 +384,13 @@ pub struct EyeOpenness {
     pub low_light: bool,
     last_time: f64,
     pub debug: EyesDebug,
+    /// The two eyes of the last frame as weighed together (debug; not on the wire).
+    pub pair: EyePair,
 }
 
 impl Default for EyeOpenness {
     fn default() -> Self {
-        Self { eyes: [EyeState::new(TUNING.initial_span); 2], calibration: None, sensitivity: 0.5, glasses: false, low_light: false, last_time: f64::NEG_INFINITY, debug: EyesDebug::default() }
+        Self { eyes: [EyeState::new(TUNING.initial_span); 2], calibration: None, sensitivity: 0.5, glasses: false, low_light: false, last_time: f64::NEG_INFINITY, debug: EyesDebug::default(), pair: EyePair::default() }
     }
 }
 
@@ -280,24 +424,40 @@ impl EyeOpenness {
         self.last_time = f64::NEG_INFINITY;
     }
 
-    /// One face frame at `time` (ms): returns the closure of the user's right and left eye.
+    /// One face frame at `time` (ms) with no expression (see [`Self::update_with`]).
     pub fn update(&mut self, right: EyeCues, left: EyeCues, time: f64) -> (f32, f32) {
+        self.update_with(right, left, time, 0.0)
+    }
+
+    /// One face frame at `time` (ms): returns the closure of the user's right
+    /// and left eye (0 open .. 1 closed) after the curve and the calm filter.
+    /// `expression` (0..1, see [`eye_expression_level`]) is how much the rest
+    /// of the face explains a narrowed eye; the two eyes are weighed together
+    /// ([`combine_eyes`]).
+    pub fn update_with(&mut self, right: EyeCues, left: EyeCues, time: f64, expression: f32) -> (f32, f32) {
         let t = &TUNING;
         let first = !self.last_time.is_finite();
         let dt = if first { 1.0 / 30.0 } else { ((time - self.last_time) / 1000.0).clamp(0.001, 0.25) as f32 };
         self.last_time = time;
         let weights = if self.low_light { t.weights_dark } else if self.glasses { t.weights_glasses } else { t.weights_plain };
         let spans = self.initial_span();
-        let mut out = [0.0f32; 2];
+        let pair = &mut self.pair;
         for eye in 0..2 {
             let cues = if eye == 0 { right } else { left };
             let state = &mut self.eyes[eye];
+            // A broken frame (NaN from a degenerate mesh) must not teach the levels: it would stick for good.
+            if !(cues.blink.is_finite() && cues.gap.is_finite() && cues.iris.is_finite()) {
+                pair.valid[eye] = false;
+                continue;
+            }
+            pair.valid[eye] = true;
             let has_iris = cues.iris > 0.0;
             let blink_closure = closure_of(cues.blink, &state.cues[0]);
             let gap_closure = closure_of(cues.gap, &state.cues[1]);
             let iris_closure = if has_iris { closure_of(cues.iris, &state.cues[2]) } else { 0.0 };
             let iris_weight = if has_iris { weights[2] } else { 0.0 };
             let fused = ((blink_closure * weights[0] + gap_closure * weights[1] + iris_closure * iris_weight) / (weights[0] + weights[1] + iris_weight)).clamp(0.0, 1.0);
+            // Each cue learns from frames the other cues vouch for, so one cue's glitch cannot teach itself.
             let geometric = if has_iris { (gap_closure * weights[1] + iris_closure * weights[2]) / (weights[1] + weights[2]) } else { gap_closure };
             state.shut = if fused < t.open_gate { (state.shut - 2.0 * dt).max(0.0) } else { state.shut + dt };
             let recover = if state.shut > t.recover_after { 1.0 - (-dt / t.recover_time).exp() } else { 0.0 };
@@ -306,7 +466,24 @@ impl EyeOpenness {
             if has_iris {
                 adapt(&mut state.cues[2], cues.iris, blink_closure.max(gap_closure), dt, spans[2], t.min_span[2], true, recover);
             }
-            let shaped = eye_curve(fused, self.sensitivity);
+            pair.fused[eye] = fused;
+            pair.blink[eye] = blink_closure;
+            pair.gap[eye] = geometric;
+        }
+        let expression = if expression.is_finite() { expression.clamp(0.0, 1.0) } else { 0.0 };
+        combine_eyes(pair, expression);
+        let mut out = [0.0f32; 2];
+        for eye in 0..2 {
+            let cues = if eye == 0 { right } else { left };
+            let state = &mut self.eyes[eye];
+            if !pair.valid[eye] {
+                out[eye] = state.calm;
+                continue;
+            }
+            let gap_closure = closure_of(cues.gap, &state.cues[1]);
+            let shaped = eye_curve(pair.combined[eye], self.sensitivity);
+            // Calm: a big change (a blink) passes at once, a small one (noise at
+            // the half-closed level) is eased in over a few frames.
             let change = shaped - state.calm;
             let (calm_band, calm_time) = if self.low_light { (t.calm_band_dark, t.calm_time_dark) } else { (t.calm_band, t.calm_time) };
             if first || change.abs() >= calm_band {
@@ -322,7 +499,7 @@ impl EyeOpenness {
                 gap: cues.gap,
                 iris: cues.iris,
                 geometry: 1.0 - gap_closure.clamp(0.0, 1.0),
-                fused,
+                fused: pair.fused[eye],
                 output: state.calm,
                 gap_open: state.cues[1].open,
                 gap_closed: state.cues[1].closed,
@@ -447,5 +624,146 @@ mod tests {
             time += 33.3;
         }
         assert!(closed > 0.95, "held close: {closed}");
+    }
+
+    const OPEN: EyeCues = EyeCues { blink: 0.08, gap: 0.29, iris: 0.66 };
+    const SHUT: EyeCues = EyeCues { blink: 0.62, gap: 0.05, iris: 0.1 };
+
+    /// Three seconds of open eyes and a few blinks, so the levels are learnt as in use.
+    fn settled() -> (EyeOpenness, f64) {
+        let mut eyes = EyeOpenness::default();
+        let mut time = 0.0;
+        for _ in 0..90 {
+            eyes.update(OPEN, OPEN, time);
+            time += 33.3;
+        }
+        for _ in 0..4 {
+            for _ in 0..5 {
+                eyes.update(SHUT, SHUT, time);
+                time += 33.3;
+            }
+            for _ in 0..60 {
+                eyes.update(OPEN, OPEN, time);
+                time += 33.3;
+            }
+        }
+        (eyes, time)
+    }
+
+    fn run(eyes: &mut EyeOpenness, time: &mut f64, frames: usize, right: EyeCues, left: EyeCues, expression: f32) -> (f32, f32) {
+        let mut out = (0.0, 0.0);
+        for _ in 0..frames {
+            out = eyes.update_with(right, left, *time, expression);
+            *time += 33.3;
+        }
+        out
+    }
+
+    #[test]
+    fn expression_level_reads_both_sides_and_the_head() {
+        let none = |_: &str| 0.0;
+        assert_eq!(eye_expression_level(none, 0.0), 0.0);
+        assert!((eye_expression_level(|n| if n == "mouthSmileRight" { 0.6 } else { 0.0 }, 0.0) - 0.6).abs() < 1e-6);
+        assert!((eye_expression_level(|n| if n == "mouthUpperUpLeft" { 0.5 } else { 0.0 }, 0.0) - 0.4).abs() < 1e-6);
+        assert_eq!(eye_expression_level(|n| if n == "eyeLookOutLeft" { 0.7 } else { 0.0 }, 0.0), 1.0);
+        assert_eq!(eye_expression_level(none, -0.3), 1.0);
+        // Looking down counts when both eyes look down (the smaller of the two).
+        assert_eq!(eye_expression_level(|n| if n.starts_with("eyeLookDown") { 0.6 } else { 0.0 }, 0.0), 1.0);
+        assert_eq!(eye_expression_level(|n| if n == "eyeLookDownLeft" { 0.6 } else { 0.0 }, 0.0), 0.0);
+        assert_eq!(eye_expression_level(none, 0.05), 0.0);
+        assert_eq!(eye_expression_level(|_| f32::NAN, f32::NAN), 0.0);
+    }
+
+    /// The reported bug: a one-sided smile (or a look at a second monitor) narrows one
+    /// eye's lid gap most of the way to closed while its blendshape rises only half way.
+    #[test]
+    fn one_eye_narrowed_by_a_smile_stays_open() {
+        // As in the diagnostics: lid gap about 70 % of the way to closed, blendshape under half way.
+        let narrowed = cues(0.22, 0.17, 0.42);
+        let slightly = cues(0.15, 0.25, 0.58);
+        // Weighed with the other eye (and the smile) it stays open, on either side.
+        for expression in [0.7, 0.0] {
+            let (mut eyes, mut time) = settled();
+            let (r, l) = run(&mut eyes, &mut time, 45, narrowed, slightly, expression);
+            assert!(r < 0.3 && l < 0.2, "smile {expression}: right {r} left {l}");
+            // Judged on its own (before the pair rule) this eye reads more than half closed.
+            let alone = eye_curve(eyes.pair.fused[0], 0.5);
+            assert!(alone > 0.5, "the narrowed eye alone reads {alone}");
+            assert!(eyes.pair.wink[0] < 0.5, "not a wink: {:?}", eyes.pair);
+            let (mut eyes, mut time) = settled();
+            let (r, l) = run(&mut eyes, &mut time, 45, slightly, narrowed, expression);
+            assert!(r < 0.2 && l < 0.3, "smile {expression}, other side: right {r} left {l}");
+        }
+    }
+
+    #[test]
+    fn a_clear_wink_still_closes_one_eye() {
+        let (mut eyes, mut time) = settled();
+        let (r, l) = run(&mut eyes, &mut time, 20, OPEN, SHUT, 0.0);
+        assert!(r < 0.05 && l > 0.95, "wink {r} {l}");
+        assert!(eyes.pair.wink[1] > 0.9);
+        let (r, l) = run(&mut eyes, &mut time, 20, SHUT, OPEN, 0.0);
+        assert!(r > 0.95 && l < 0.05, "other wink {r} {l}");
+    }
+
+    #[test]
+    fn a_blink_during_a_smile_closes_both_eyes() {
+        let (mut eyes, mut time) = settled();
+        let (r, l) = run(&mut eyes, &mut time, 30, cues(0.12, 0.26, 0.6), cues(0.12, 0.26, 0.6), 0.8);
+        assert!(r < 0.1 && l < 0.1, "smiling, open: {r} {l}");
+        let (r, l) = run(&mut eyes, &mut time, 4, SHUT, SHUT, 0.8);
+        assert!(r > 0.95 && l > 0.95, "blink while smiling: {r} {l}");
+    }
+
+    #[test]
+    fn a_broken_frame_does_not_poison_the_levels() {
+        let (mut eyes, mut time) = settled();
+        let before = run(&mut eyes, &mut time, 1, OPEN, OPEN, 0.0);
+        let nan = cues(f32::NAN, 0.29, 0.66);
+        let held = eyes.update_with(nan, cues(0.08, f32::INFINITY, 0.66), time, f32::NAN);
+        time += 33.3;
+        assert_eq!(held, before);
+        assert!(!eyes.pair.valid[0] && !eyes.pair.valid[1]);
+        let (r, l) = run(&mut eyes, &mut time, 5, OPEN, OPEN, f32::NAN);
+        assert!(r.is_finite() && l.is_finite() && r < 0.05 && l < 0.05, "{r} {l}");
+        let (r, l) = run(&mut eyes, &mut time, 4, SHUT, SHUT, 0.0);
+        assert!(r > 0.95 && l > 0.95, "blink after a broken frame: {r} {l}");
+        // One eye broken: the other one still follows on its own.
+        let (r, l) = run(&mut eyes, &mut time, 10, OPEN, nan, 0.0);
+        assert!(r < 0.05 && l.is_finite(), "{r} {l}");
+    }
+
+    /// A pair frame with both eyes valid: (fused, blink closure, gap closure) per eye.
+    fn pair_of(right: (f32, f32, f32), left: (f32, f32, f32)) -> EyePair {
+        EyePair { valid: [true, true], fused: [right.0, left.0], blink: [right.1, left.1], gap: [right.2, left.2], ..Default::default() }
+    }
+
+    /// A real wink raises the cheek on its side (expression 0.6-0.75): a clear closure is not vetoed.
+    #[test]
+    fn a_wink_with_a_raised_cheek_closes() {
+        let mut pair = pair_of((0.05, 0.0, 0.05), (0.95, 0.6, 1.05));
+        combine_eyes(&mut pair, 0.7);
+        assert!(pair.wink[1] > 0.95, "{pair:?}");
+        assert!(eye_curve(pair.combined[1], 0.5) > 0.9 && eye_curve(pair.combined[0], 0.5) < 0.05, "{pair:?}");
+        // Through the whole estimator: a wink while smiling with that cheek.
+        let (mut eyes, mut time) = settled();
+        let (r, l) = run(&mut eyes, &mut time, 20, OPEN, cues(0.4, 0.04, 0.08), 0.7);
+        assert!(r < 0.05 && l > 0.9, "wink with a raised cheek: {r} {l}");
+    }
+
+    /// Looking down lowers both upper lids half way; the blendshape barely moves.
+    #[test]
+    fn looking_down_stays_mostly_open() {
+        let down = |n: &str| if n.starts_with("eyeLookDown") { 0.6 } else { 0.0 };
+        let expression = eye_expression_level(down, 0.0);
+        let mut pair = pair_of((0.6, 0.3, 0.7), (0.6, 0.3, 0.7));
+        combine_eyes(&mut pair, expression);
+        for eye in 0..2 {
+            assert!(eye_curve(pair.combined[eye], 0.5) < 0.35, "eye {eye}: {pair:?}");
+        }
+        // Without the look-down term the same frame closed both eyes most of the way.
+        let mut plain = pair_of((0.6, 0.3, 0.7), (0.6, 0.3, 0.7));
+        combine_eyes(&mut plain, 0.0);
+        assert!(eye_curve(plain.combined[0], 0.5) > 0.6, "{plain:?}");
     }
 }

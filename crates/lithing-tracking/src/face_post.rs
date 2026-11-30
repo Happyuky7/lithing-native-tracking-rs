@@ -2,8 +2,9 @@
 //! eye openness (eyes.rs), the eye-side vote, blendshape side naming and
 //! the stability filter. Input: one frame's landmarks and blendshapes.
 
-use crate::eyes::{EyeCalibration, EyeOpenness, EyesDebug, measure_eye_geometry};
+use crate::eyes::{EyeCalibration, EyeOpenness, EyePair, EyesDebug, eye_expression_level, measure_eye_geometry};
 use crate::gaze::{GazeCalibration, GazeSample, map_gaze_axis};
+use crate::hand_plausibility::FaceRegion;
 use crate::types::{BLENDSHAPE_CHANNELS, BLENDSHAPE_NAMES, FaceDetection, TrackingData};
 use std::f32::consts::PI;
 
@@ -81,6 +82,9 @@ fn side_partner() -> [usize; 52] {
     partner
 }
 
+/// How long the last face box decides whether a new hand sits on the face.
+const FACE_REGION_MEMORY_MS: f64 = 500.0;
+
 const B_EYE_BLINK_LEFT: usize = 9;
 const B_EYE_BLINK_RIGHT: usize = 10;
 const B_JAW_OPEN: usize = 25;
@@ -96,6 +100,9 @@ pub struct FacePost {
     /// Aspect-corrected eye distance and eye centre of the last face (the hands measure against them).
     pub face_scale: f32,
     pub face_center: (f32, f32),
+    /// The face mesh's bounding box of the last face and when it was seen (judging new hands).
+    face_region: FaceRegion,
+    face_region_time: f64,
     filtered: [f32; 14],
     previous: [f32; 14],
     velocity: [f32; 14],
@@ -191,6 +198,8 @@ impl FacePost {
             eye_sides_swapped: false,
             face_scale: 0.0,
             face_center: (0.5, 0.4),
+            face_region: FaceRegion::default(),
+            face_region_time: f64::NEG_INFINITY,
             filtered: [0.0; 14],
             previous: [0.0; 14],
             velocity: [0.0; 14],
@@ -260,6 +269,10 @@ impl FacePost {
         let eye_axis = (eye_delta.0 / eye_distance, eye_delta.1 / eye_distance);
         self.face_scale = eye_delta.0.hypot(eye_delta.1 * aspect);
         self.face_center = eye_center;
+        if let Some(region) = FaceRegion::of_points(points, self.face_scale) {
+            self.face_region = region;
+            self.face_region_time = time;
+        }
         let face_down = (-eye_axis.1, eye_axis.0);
         let nose_offset = (nose.0 - eye_center.0, nose.1 - eye_center.1);
         let scores = &face.blendshapes;
@@ -289,8 +302,10 @@ impl FacePost {
         let mut cues_left = measure_eye_geometry(points, 1, aspect);
         cues_right.blink = eye_blend(B_EYE_BLINK_RIGHT);
         cues_left.blink = eye_blend(B_EYE_BLINK_LEFT);
-        // Each eye on its own: linking near-equal eyes cost accuracy on one-sided squints and smiles.
-        let (blink_right, blink_left) = self.eyes.update(cues_right, cues_left, time);
+        // Each eye on its own up to a small difference; more of one eye closing alone needs a clear
+        // wink, and a smile or a look to the side (which narrow one eye) is not one (eyes::combine_eyes).
+        let expression = eye_expression_level(|name| scores[idx(name)], raw_yaw_estimate(nose_offset, eye_axis, eye_distance) - self.baseline.yaw);
+        let (blink_right, blink_left) = self.eyes.update_with(cues_right, cues_left, time, expression);
         self.eyes_debug = Some(self.eyes.debug);
         let iris_offset = |iris: usize, ca: usize, cb: usize, upper: usize, lower: usize| {
             if points.len() <= iris {
@@ -382,6 +397,17 @@ impl FacePost {
         self.blendshapes = Some(out);
     }
 
+    /// The face box as last seen, unless that was more than 500 ms before `time`
+    /// (a real hand in front of the face, or no face at all).
+    pub fn recent_face_region(&self, time: f64) -> Option<FaceRegion> {
+        (time - self.face_region_time <= FACE_REGION_MEMORY_MS).then_some(self.face_region)
+    }
+
+    /// The two eyes of the last face as weighed together (expression allowance, wink rule).
+    pub fn eye_pair(&self) -> &EyePair {
+        &self.eyes.pair
+    }
+
     /// A frame without a face: hold the last pose briefly, then ease to neutral.
     pub fn missing(&mut self, time: f64) -> TrackingData {
         let hold = if self.settings.low_light { 950.0 } else if self.settings.high_light { 550.0 } else { 350.0 };
@@ -403,6 +429,8 @@ impl FacePost {
 
     fn smooth(&mut self, input: [f32; 14], time: f64) -> TrackingData {
         if !self.last_filter_time.is_finite() || time - self.last_filter_time > 500.0 {
+            // A non-finite start would stay in the filter (and the avatar) for good: neutral instead.
+            let input = input.map(|value| if value.is_finite() { value } else { 0.0 });
             self.filtered = input;
             self.previous = input;
             self.velocity = [0.0; 14];
@@ -413,6 +441,13 @@ impl FacePost {
         self.last_filter_time = time;
         let (low, high) = (self.settings.low_light, self.settings.high_light);
         let stability = clamp(self.settings.stability + if low { 0.24 } else if high { 0.14 } else { 0.0 }, 0.0, 1.0);
+        // A non-finite reading would stay in the filter (and the avatar) for good: hold the last value.
+        let mut input = input;
+        for (value, held) in input.iter_mut().zip(self.filtered) {
+            if !value.is_finite() {
+                *value = held;
+            }
+        }
         if self.pose_history.len() == 3 {
             self.pose_history.remove(0);
         }

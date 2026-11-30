@@ -210,7 +210,9 @@ impl FaceModels {
     }
 }
 
-/// Thresholds and rates of the hand models (the web app's values).
+/// Thresholds and rates of the hand models. The tracker sets the three
+/// thresholds per frame from the light mode (`hand_plausibility::hand_confidence`,
+/// as the web app does); these defaults are what a bare `HandModels` uses.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, rename_all = "camelCase"))]

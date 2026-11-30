@@ -84,7 +84,7 @@ the client's setters of the same names as the web tracker's:
 
 | Web (FaceTracker / Tracking panel) | Native |
 |---|---|
-| `setLowLightMode` ("Mejorar camara con poca luz") | `face.lowLight` + `hands.lowLight`. The face models see the web's canvas filter `blur() brightness() contrast() saturate(0.78)` with the adaptive brightness from the 32x24 light meter (`light.rs`, same EMA, same `toFixed(2)` values: identical filter strings on every test frame), detection / presence thresholds 0.28 / 0.34, hold 950 ms (face) / 600 ms (hands), stability +0.24, 3-frame median and step limits x0.52, calmer wrist (x0.65) and finger (+0.15) smoothing. Recalibrates on a change. |
+| `setLowLightMode` ("Mejorar camara con poca luz") | `face.lowLight` + `hands.lowLight`. The face models see the web's canvas filter `blur() brightness() contrast() saturate(0.78)` with the adaptive brightness from the 32x24 light meter (`light.rs`, same EMA, same `toFixed(2)` values: identical filter strings on every test frame), detection / presence thresholds 0.28 / 0.34, hold 950 ms (face) / 600 ms (hands), stability +0.24, 3-frame median and step limits x0.52, calmer wrist (x0.65) and finger (+0.15) smoothing, hand model thresholds 0.65 / 0.7 / 0.55 and new hands shown after 280 ms (normal: 0.55 / 0.6 / 0.5, 180 ms). Recalibrates on a change. |
 | `setHighLightMode` ("Mejorar camara sobreexpuesta") | `face.highLight` + `hands.highLight`: `brightness(0.72) contrast(1.1) saturate(0.9)`, thresholds 0.38 / 0.44, hold 550 ms, stability +0.14, median and step limits x0.68, wrist x0.85. Low light wins when both are set, as on the web. |
 | `setGlassesTrackingMode` ("Tracking optimizado para gafas") | `face.glassesMode`: blink geometry weight 0.55 (else 0.9), gaze 0.8 / 0.2 (x) and 0.85 / 0.15 (y) blendshapes / iris (else 0.55 / 0.45, 0.65 / 0.35). |
 | `setMirrorFaceTracking`, `setMirrorHandTracking` | `face.mirror`, `hands.mirror` |
@@ -96,6 +96,8 @@ the client's setters of the same names as the web tracker's:
 | `setTongueTracking(enabled, tuning)` | `tongueEnabled`, `tongueTuning` (readings arrive in the blendshapes) |
 | `calibrate` | `calibrate` command (24 face frames, as on the web) |
 | eye-side vote, wink separation, hold / ease to neutral | automatic, ported in `face_post.rs` |
+| eyes weighed together (`combineEyes`, `eyeExpressionLevel`: no false winks from a smile, a look to the side or down, a turned head; clear winks kept) | automatic, `eyes.rs` (`EyeOpenness::pair` has the combined closure and wink evidence; not sent on the wire) |
+| hand plausibility (`hand-plausibility.ts`: size, shape, a new hand on the face, score, duplicates, acquisition) | automatic, `hand_plausibility.rs` + `hands_post.rs` (`HandsPost::rejections` per detection) |
 | `predict(now)` (motion prediction) | `NativeFaceTracker.predict` (port of motion-predictor.ts, fed with each detection at its capture time) |
 | `setDelegate('GPU' / 'CPU')` | provider Auto / CPU on the next `start` |
 | `setDetectionThread`, `setWorkerFallback`, `setHandWorker` | accepted and ignored: native detection always has its own threads |
@@ -157,6 +159,39 @@ camera it answers from the list read when the camera opened. Client:
   reproduces Chromium's accelerated canvas as measured on D3D11 / NVIDIA (see
   ARCHITECTURE.md, "Light filters"); a software-rendered WebView skips the
   small blur, which the native filter does not imitate.
+
+## Android
+
+The same plugin runs on Android with `default-features = false, features = ["nnapi"]`
+(no nokhwa, no DirectML). What differs:
+
+* Camera: the plugin's Kotlin half (`android/`, registered by the plugin as
+  `com.lithing.tracking.LithingCameraPlugin`) opens Camera2 with an `ImageReader`
+  (YUV_420_888, no preview) and hands each image to Rust through JNI; the frames
+  feed `push::push_source`, so the tracker runs unchanged. `list_cameras` lists
+  front cameras first with the WebView's labels (`0: camera2 1, facing front
+  (Camera2)`), so `matchNativeCamera` finds the camera chosen in the page and an
+  empty choice opens the selfie camera. The camera permission is asked on `start`
+  if the page has not got it yet. `keepFrameRate` picks the fixed AE range
+  (30-30) over a variable one. The camera is closed while the activity is paused
+  and reopened on resume; if another user takes it (the WebView's
+  `getUserMedia`), it stays closed. `list_camera_formats` and
+  `list_camera_controls` return nothing (Auto only).
+* Models: bundled as APK assets under `models/` (the app's
+  `tauri.android.conf.json` resources); `start` copies them to
+  `<files>/lithing-models` once per install / update and loads them from there.
+* ONNX Runtime: static, from `ort`'s Android download; the app must ship
+  `libc++_shared.so` in `jniLibs/<abi>` (the app's build.rs copies it from the NDK).
+* Providers: Auto is the CPU; `provider: "nnapi"` tries NNAPI.
+* One camera user at a time: the page must stop native tracking before it opens
+  the camera in the WebView (the app's "Use as PC camera" does).
+* Logcat: `LithingCamera` (Kotlin) logs the opened camera (size, chosen AE target
+  range, the ranges offered, rotation) and every 5 s the delivered rate, exposure
+  time, frame duration, ISO and AE state; `LithingTracking` (Rust) logs the
+  settings at start and on every `update_settings` (light modes, glasses, rates)
+  and every 5 s the frame, face and hand rates and costs, the hands shown and, in
+  low / high light, the metered luminance, the filter and the canvas size the
+  face models saw. `adb logcat -s LithingCamera LithingTracking`.
 
 ## Behaviour notes
 

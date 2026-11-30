@@ -1,7 +1,9 @@
 //! The web tracker's low / high light modes ("Mejorar cámara con poca luz" /
 //! "Mejorar cámara sobreexpuesta"): the face models see a filtered copy of
-//! the camera frame, drawn into a 640x480 canvas with a CSS filter
-//! (src/app/face-tracker.ts `update`, detection-worker.ts `processLight`):
+//! the camera frame, drawn into a canvas 640 wide with the camera's own
+//! proportions (640x480 for a 4:3 camera, 640x360 for 16:9, 640x853 for a
+//! portrait phone frame) with a CSS filter (src/app/face-tracker.ts
+//! `update`, detection-worker.ts `processLight`):
 //!
 //! * low light: `blur(b) brightness(B) contrast(C) saturate(0.78)` where `B`
 //!   follows a light meter (the frame drawn into a 32x24 canvas, centre
@@ -30,15 +32,29 @@
 //!   renormalised over the pixels inside. The blurred image is stored as
 //!   8-bit before the colour filters run. (Chromium's software canvas skips
 //!   blurs this small; the app's canvas is the GPU one.)
-//! * `drawImage` of a frame of another size into the 640x480 canvas, and of
-//!   the frame into the 32x24 light meter, is bilinear (no mipmaps).
+//! * `drawImage` of a frame of another size into the processing canvas, and
+//!   of the frame into the 32x24 light meter, is bilinear (no mipmaps).
 
 use crate::frame::Frame;
 use std::time::Instant;
 
-/// The processing canvas of the web tracker.
+/// The processing canvas of the web tracker: 640 wide, its height from the
+/// camera's proportions (see [`processing_size`]); 480 for a 4:3 camera.
 pub const PROCESSING_WIDTH: u32 = 640;
 pub const PROCESSING_HEIGHT: u32 = 480;
+
+/// The size of the processing canvas for a `width`x`height` frame: 640 wide
+/// and `Math.round(640 * height / width)` high, as the web tracker sizes it
+/// (a 16:9 frame squeezed into 4:3 shows the landmarker a narrower face and
+/// the eyes read wrong; a portrait phone frame squeezed into 4:3 is distorted
+/// by 1.8x).
+pub fn processing_size(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (PROCESSING_WIDTH, PROCESSING_HEIGHT);
+    }
+    let h = (PROCESSING_WIDTH as f64 * (height as f64 / width as f64)).round();
+    (PROCESSING_WIDTH, (h as u32).max(1))
+}
 /// `lowLightBrightness` before the first measurement.
 pub const INITIAL_LOW_LIGHT_BRIGHTNESS: f64 = 1.38;
 /// Chromium's accelerated canvas writes its blur and colour-matrix results
@@ -236,7 +252,8 @@ impl LightFilter {
     }
 
     /// The frame the face models should see: `frame` itself without a
-    /// light mode, else the filtered 640x480 copy (valid until the next call),
+    /// light mode, else the filtered copy 640 wide with the frame's
+    /// proportions (valid until the next call),
     /// and what was done (also kept in `last`).
     pub fn process<'a>(&'a mut self, frame: &'a Frame, mode: LightMode) -> (&'a Frame, LightState) {
         let start = Instant::now();
@@ -252,10 +269,18 @@ impl LightFilter {
         (&self.output, self.last)
     }
 
-    /// Draws `frame` into the 640x480 output with `filter` (no metering, no state change).
+    /// Draws `frame` into the output (640 wide, the frame's proportions, see
+    /// [`processing_size`]) with `filter` (no metering, no state change).
     pub fn render(&mut self, frame: &Frame, filter: &CssFilter) -> &Frame {
-        let (w, h) = (PROCESSING_WIDTH as usize, PROCESSING_HEIGHT as usize);
-        let source: &[u8] = if frame.width == PROCESSING_WIDTH && frame.height == PROCESSING_HEIGHT {
+        let (out_w, out_h) = processing_size(frame.width, frame.height);
+        let (w, h) = (out_w as usize, out_h as usize);
+        if (self.output.width, self.output.height) != (out_w, out_h) {
+            // Only when the camera's size changes (a phone turned, another camera).
+            self.output.width = out_w;
+            self.output.height = out_h;
+            self.output.rgb.resize(w * h * 3, 0);
+        }
+        let source: &[u8] = if frame.width == out_w && frame.height == out_h {
             &frame.rgb
         } else {
             self.scaled.resize(w * h * 3, 0);
@@ -708,6 +733,30 @@ mod tests {
             let fast = light.render(&frame, &filter).rgb.clone();
             let (rate, max) = compare(&fast, &reference_filter(&rgb, w, h, &filter));
             assert!(max <= 1 && rate < 5e-3, "blur {sigma}: {rate} differ, max {max}");
+        }
+    }
+
+    #[test]
+    fn the_canvas_keeps_the_camera_proportions() {
+        assert_eq!(processing_size(640, 480), (640, 480));
+        assert_eq!(processing_size(1280, 960), (640, 480));
+        assert_eq!(processing_size(1280, 720), (640, 360));
+        // A phone's portrait frame (rotated upright) is taller than wide.
+        assert_eq!(processing_size(480, 640), (640, 853));
+        assert_eq!(processing_size(720, 1280), (640, 1138));
+        // Math.round(640 * 1080 / 1920) = 360, Math.round(640 * 1088 / 1920) = 363 (362.67).
+        assert_eq!(processing_size(1920, 1088), (640, 363));
+        assert_eq!(processing_size(0, 0), (640, 480));
+        let mut light = LightFilter::new();
+        for (w, h) in [(480u32, 640u32), (1280, 720), (640, 480), (480, 640)] {
+            let frame = Frame::new(0, w, h, vec![60; (w * h * 3) as usize]);
+            let (out, state) = light.process(&frame, LightMode::Low);
+            assert_eq!((out.width, out.height), processing_size(w, h));
+            assert_eq!(out.rgb.len(), (out.width * out.height * 3) as usize);
+            // A flat grey frame stays flat (no stretched border, no stale pixels from the last size).
+            let first = out.rgb[0];
+            assert!(out.rgb.iter().all(|&v| v == first), "{w}x{h}");
+            assert_eq!(state.mode, LightMode::Low);
         }
     }
 
